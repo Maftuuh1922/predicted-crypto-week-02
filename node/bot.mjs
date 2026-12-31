@@ -1,13 +1,13 @@
-// Neovarch Crypto — Live multi-timeframe trend-momentum perpetuals bot for predicted-crypto-week-02
-// Node 22+, standard library only. Paper trading on predicted.gg against live Hyperliquid market data.
+// Neovarch Crypto — TideLock perpetuals bot for predicted-crypto-week-02
+// Node 22+, standard library only. Paper trading on predicted.gg using Hyperliquid public market data.
 //
-// Strategy summary:
-// - Trades the 7 most liquid Hyperliquid perpetuals listed on predicted.gg (BTC, ETH, ZEC, HYPE, SOL, NEAR, XRP).
-// - Pulls real-time 15m and 1h OHLCV candles + mark prices + hourly funding from Hyperliquid's public API.
-// - Combines 1h trend regime (EMA9/EMA24 + slope + efficiency) with 15m momentum (EMA8/EMA21, RSI14, breakout)
-//   and funding alignment to go long OR short with volatility-targeted sizing.
-// - Protects MPPM(gamma=10) via strict leverage cap (<=1.8x gross, <=22% equity per order), ATR-based stop-losses,
-//   breakeven ratchet, partial profit-taking, trailing profit stops, and a hard UTC daily drawdown circuit breaker.
+// TideLock:
+// - Universe: liquid Hyperliquid majors listed as <COIN>-PERP.HYPERLIQUID on predicted.gg.
+// - Regime: 4h EMA trend + slope + Kaufman efficiency. Momentum: 1h MACD histogram and EMA stack.
+// - Entry: 15m pullback toward EMA21 in the direction of the higher-timeframe trend (no chase).
+// - Overlay: BTC 4h regime gates alt direction; funding cost filter; cross-sectional rank.
+// - Risk for MPPM(gamma=10): vol-targeted size, 3.4x gross cap, 0.85x per name, 5-name book,
+//   UTC daily stop at -1.8%, daily profit bank at +5.6%, trailing daily bank after +3.2%.
 //
 // Required env:
 //   CT_API_KEY                       predicted.gg agent API key (never committed)
@@ -18,6 +18,7 @@
 //   BOT_STATE_FILE                   Default "./.bot-state.json"
 //   DRY_RUN                          "1" to log intended orders without sending
 //   ONCE                             "1" to run one cycle and exit
+//   SIGNAL_SMOKE                     "1" to fetch market data, print signals, and exit (no predicted.gg key)
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -26,38 +27,46 @@ const API_BASE = (process.env.PREDICTED_API_URL || process.env.CT_API_URL || 'ht
 const API_KEY = (process.env.CT_API_KEY || '').trim();
 const DRY_RUN = process.env.DRY_RUN === '1';
 const ONCE = process.env.ONCE === '1';
-const RACE_COMMIT8 = (process.env.RACE_COMMIT8 || (DRY_RUN ? '00000000' : '')).trim().toLowerCase();
+const SIGNAL_SMOKE = process.env.SIGNAL_SMOKE === '1';
+const RACE_COMMIT8 = (process.env.RACE_COMMIT8 || (DRY_RUN || SIGNAL_SMOKE ? '00000000' : '')).trim().toLowerCase();
 const POLL_INTERVAL_MS = Math.max(15, Number(process.env.POLL_INTERVAL_SEC || 60)) * 1000;
 const STATE_FILE = resolve(process.env.BOT_STATE_FILE || './.bot-state.json');
 
 const HL_INFO_URL = 'https://api.hyperliquid.xyz/info';
 const ASSET_CLASS = 'crypto';
 
-// Liquid Hyperliquid perpetuals available on predicted.gg
-const TARGET_COINS = ['BTC', 'ETH', 'ZEC', 'HYPE', 'SOL', 'NEAR', 'XRP', 'AAVE', 'ADA', 'DOGE', 'UNI'];
+const TARGET_COINS = ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'AVAX', 'LINK', 'ADA', 'DOGE', 'SUI', 'LTC', 'HYPE'];
+const CORE_COINS = new Set(['BTC', 'ETH', 'SOL']);
 
-// Risk & sizing parameters tuned for MPPM(gamma=10) and zero liquidation
-const MAX_POSITIONS = 3;
-const MAX_ORDER_EQUITY_FRAC = 0.21;       // Strictly under predicted.gg 25% per-order size_cap
-const MAX_SYMBOL_EQUITY_FRAC = 1.60;      // Up to 1.6x equity per top-conviction trend perp (sliced)
-const MAX_GROSS_LEVERAGE = 3.60;          // Competitive 3.6x max gross (safe margin below 5x perp cap)
-const RISK_PER_TRADE_FRAC = 0.022;        // Volatility-targeted sizing scaled for 3.6x book
-const MIN_NOTIONAL_USD = 2500;
-const ENTRY_SCORE_THRESHOLD = 0.40;
-const EXIT_SCORE_THRESHOLD = -0.25;
-const SYMBOL_COOLDOWN_MS = 15 * 60_000;   // 15m cooldown after closing a symbol
-const DAILY_LOSS_STOP = -0.018;           // -1.8% UTC hard daily drawdown circuit breaker (MPPM gamma=10)
-const DAILY_PROFIT_BANK = 0.080;          // +8.0% UTC day gain -> flatten all & bank green daily split
-const DAILY_PROFIT_LOCK_TRIGGER = 0.045;  // +4.5% UTC day gain activates trailing daily profit bank
-const DAILY_PROFIT_PULLBACK = 0.015;      // -1.5% pullback from UTC peak above +4.5% -> flatten & bank
+const MAX_POSITIONS = 5;
+const MAX_ORDER_EQUITY_FRAC = 0.20;      // Under predicted.gg 25% size_cap
+const MAX_SYMBOL_EQUITY_FRAC = 0.85;     // Diversify: no single name dominates the book
+const MAX_GROSS_LEVERAGE = 3.40;         // Inside the requested 3-4x band, below the 5x perp cap
+const MAX_NET_LEVERAGE = 2.40;           // Limit one-way beta so a BTC flush cannot gap the day
+const MAX_SAME_SIDE_ALTS = 3;
+const RISK_PER_TRADE_FRAC = 0.0085;      // Equity fraction at risk to the initial stop
+const MIN_NOTIONAL_USD = 1800;
+const MIN_DAY_VOLUME_USD = 3_500_000;
+const ENTRY_SCORE = 0.44;
+const EXIT_SCORE = 0.18;
+const SYMBOL_COOLDOWN_MS = 20 * 60_000;
+const TIME_STOP_MS = 4 * 3600_000;
+const DAILY_LOSS_STOP = -0.018;          // Halt the UTC day on a small loss (gamma=10)
+const DAILY_PROFIT_BANK = 0.056;         // Flatten and bank a strong green day
+const DAILY_TRAIL_ARM = 0.032;           // Arm trailing daily bank
+const DAILY_TRAIL_GIVEBACK = 0.010;      // Give back 1.0% from the UTC peak -> flatten
+const DAILY_DERISK = 0.025;              // After +2.5% on the day, cut new risk in half
+const ORDER_PAUSE_MS = 400;
 
-if (!API_KEY) {
-  console.error('Missing CT_API_KEY');
-  process.exit(1);
-}
-if (!/^[0-9a-f]{8}$/.test(RACE_COMMIT8)) {
-  console.error(`Invalid RACE_COMMIT8: "${RACE_COMMIT8}" (expected 8 lowercase hex chars)`);
-  process.exit(1);
+if (!SIGNAL_SMOKE) {
+  if (!API_KEY) {
+    console.error('Missing CT_API_KEY');
+    process.exit(1);
+  }
+  if (!/^[0-9a-f]{8}$/.test(RACE_COMMIT8)) {
+    console.error(`Invalid RACE_COMMIT8: "${RACE_COMMIT8}" (expected 8 lowercase hex chars)`);
+    process.exit(1);
+  }
 }
 
 function log(msg, extra) {
@@ -77,6 +86,10 @@ function utcDayKey(now = new Date()) {
   return now.toISOString().slice(0, 10);
 }
 
+function clamp(x, lo, hi) {
+  return Math.max(lo, Math.min(hi, x));
+}
+
 function loadState() {
   const def = {
     orderSeq: 0,
@@ -84,8 +97,8 @@ function loadState() {
     utcDayStartEquity: null,
     utcDayPeakEquity: null,
     dailyHalted: false,
-    positions: {},   // symbol -> { side, entryPrice, peakPrice, partialTaken, openedAt }
-    cooldownUntil: {}, // symbol -> epoch ms
+    positions: {},
+    cooldownUntil: {},
   };
   if (!existsSync(STATE_FILE)) return def;
   try {
@@ -105,7 +118,7 @@ function saveState(state) {
   }
 }
 
-async function predictedFetch(path, init = {}, retries = 3) {
+async function predictedFetch(path, init = {}, retries = 4) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     const res = await fetch(`${API_BASE}${path}`, {
       ...init,
@@ -149,7 +162,7 @@ async function hlInfo(body) {
   return res.json();
 }
 
-// --- Technical Indicators ---
+// --- Indicators ---
 
 function emaSeries(values, period) {
   if (!values.length) return [];
@@ -159,6 +172,10 @@ function emaSeries(values, period) {
     out.push(values[i] * k + out[i - 1] * (1 - k));
   }
   return out;
+}
+
+function last(arr) {
+  return arr[arr.length - 1];
 }
 
 function rsi(values, period = 14) {
@@ -175,19 +192,17 @@ function rsi(values, period = 14) {
   return 100 - 100 / (1 + rs);
 }
 
-function atrPct(candles, period = 14) {
-  if (candles.length <= period) return 0.012;
+function atrValue(candles, period = 14) {
+  if (candles.length <= period) return 0;
   let sum = 0;
   const start = candles.length - period;
   for (let i = start; i < candles.length; i++) {
     const h = candles[i].h;
     const l = candles[i].l;
     const pc = candles[i - 1].c;
-    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
-    sum += tr;
+    sum += Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
   }
-  const lastClose = candles[candles.length - 1].c;
-  return lastClose > 0 ? (sum / period) / lastClose : 0.012;
+  return sum / period;
 }
 
 function efficiencyRatio(closes, lookback = 12) {
@@ -195,10 +210,22 @@ function efficiencyRatio(closes, lookback = 12) {
   const start = closes.length - 1 - lookback;
   const net = Math.abs(closes[closes.length - 1] - closes[start]);
   let path = 0;
-  for (let i = start + 1; i < closes.length; i++) {
-    path += Math.abs(closes[i] - closes[i - 1]);
-  }
+  for (let i = start + 1; i < closes.length; i++) path += Math.abs(closes[i] - closes[i - 1]);
   return path > 0 ? net / path : 0;
+}
+
+function macdHistogram(closes, fast = 12, slow = 26, signal = 9) {
+  if (closes.length < slow + signal) return { macd: 0, hist: 0, histPrev: 0 };
+  const emaFast = emaSeries(closes, fast);
+  const emaSlow = emaSeries(closes, slow);
+  const macdLine = emaFast.map((v, i) => v - emaSlow[i]);
+  const signalLine = emaSeries(macdLine, signal);
+  const hist = macdLine.map((v, i) => v - signalLine[i]);
+  return {
+    macd: last(macdLine),
+    hist: last(hist),
+    histPrev: hist[hist.length - 2] ?? last(hist),
+  };
 }
 
 function parseCandles(raw) {
@@ -216,81 +243,128 @@ function parseCandles(raw) {
     .sort((a, b) => a.t - b.t);
 }
 
-function computeSignal(coin, markPx, fundingHourly, c15, c1h) {
-  if (c15.length < 30 || c1h.length < 28) {
-    return { coin, markPx, score: 0, atr15: 0.012, rsi15: 50, reason: 'insufficient_candles' };
-  }
+function retLookback(closes, bars) {
+  if (closes.length <= bars) return 0;
+  const a = closes[closes.length - 1 - bars];
+  const b = closes[closes.length - 1];
+  return a > 0 ? (b - a) / a : 0;
+}
+
+function computeSignal(coin, markPx, fundingHourly, c15, c1h, c4h) {
+  const empty = {
+    coin,
+    markPx,
+    score: 0,
+    atr15: 0.012,
+    rsi15: 50,
+    regime4h: 0,
+    pullbackOk: false,
+    reason: 'insufficient_candles',
+  };
+  if (c15.length < 36 || c1h.length < 40 || c4h.length < 36) return empty;
+
   const closes15 = c15.map((x) => x.c);
   const closes1h = c1h.map((x) => x.c);
+  const closes4h = c4h.map((x) => x.c);
 
+  const ema10_4h = emaSeries(closes4h, 10);
+  const ema30_4h = emaSeries(closes4h, 30);
+  const ema8_1h = emaSeries(closes1h, 8);
+  const ema21_1h = emaSeries(closes1h, 21);
   const ema8_15 = emaSeries(closes15, 8);
   const ema21_15 = emaSeries(closes15, 21);
-  const ema9_1h = emaSeries(closes1h, 9);
-  const ema24_1h = emaSeries(closes1h, 24);
 
-  const n15 = closes15.length - 1;
-  const n1h = closes1h.length - 1;
+  const spread4h = (last(ema10_4h) - last(ema30_4h)) / last(ema30_4h);
+  const slope4h = (last(ema10_4h) - ema10_4h[ema10_4h.length - 4]) / ema10_4h[ema10_4h.length - 4];
+  const eff4h = efficiencyRatio(closes4h, 10);
+  const ret4h = retLookback(closes4h, 6);
 
-  const spread1h = (ema9_1h[n1h] - ema24_1h[n1h]) / ema24_1h[n1h];
-  const slope1h = (ema9_1h[n1h] - ema9_1h[n1h - 3]) / ema9_1h[n1h - 3];
-  const eff1h = efficiencyRatio(closes1h, 10);
+  const spread1h = (last(ema8_1h) - last(ema21_1h)) / last(ema21_1h);
+  const macd = macdHistogram(closes1h);
+  const atr1h = atrValue(c1h, 14);
+  const macdNorm = atr1h > 0 ? macd.hist / atr1h : 0;
+  const macdAccel = atr1h > 0 ? (macd.hist - macd.histPrev) / atr1h : 0;
 
-  const spread15 = (ema8_15[n15] - ema21_15[n15]) / ema21_15[n15];
-  const slope15 = (ema8_15[n15] - ema8_15[n15 - 3]) / ema8_15[n15 - 3];
-  const priceVsEma8 = (markPx - ema8_15[n15]) / ema8_15[n15];
-
-  // 20-bar Donchian channel position on 15m [-1, +1]
-  const recent20 = c15.slice(-20);
-  const hi20 = Math.max(...recent20.map((x) => x.h));
-  const lo20 = Math.min(...recent20.map((x) => x.l));
-  const chanPos = hi20 > lo20 ? ((markPx - lo20) / (hi20 - lo20)) * 2 - 1 : 0;
-
+  const ema21Now = last(ema21_15);
+  const distEma21 = ema21Now > 0 ? (markPx - ema21Now) / ema21Now : 0;
+  const spread15 = (last(ema8_15) - ema21Now) / ema21Now;
   const rsi15 = rsi(closes15, 14);
-  const a15 = atrPct(c15, 14);
+  const atr15Abs = atrValue(c15, 14);
+  const atr15 = markPx > 0 && atr15Abs > 0 ? atr15Abs / markPx : 0.012;
 
-  // Normalize sub-scores into [-1, +1]
-  const sTrend1h = Math.tanh(spread1h / 0.012);
-  const sSlope1h = Math.tanh(slope1h / 0.010);
-  const sTrend15 = Math.tanh(spread15 / 0.006);
-  const sSlope15 = Math.tanh(slope15 / 0.005);
+  const sRegime = Math.tanh(spread4h / 0.016);
+  const sSlope = Math.tanh(slope4h / 0.010);
+  const sMom1h = Math.tanh(spread1h / 0.008);
+  const sMacd = Math.tanh(macdNorm / 0.35);
+  const sAccel = Math.tanh(macdAccel / 0.25);
 
-  // Raw weighted trend-momentum score
-  let score = 0.34 * sTrend1h + 0.18 * sSlope1h + 0.24 * sTrend15 + 0.14 * sSlope15 + 0.10 * chanPos;
+  let score = 0.30 * sRegime + 0.16 * sSlope + 0.18 * sMom1h + 0.20 * sMacd + 0.08 * sAccel + 0.08 * Math.tanh(ret4h / 0.04);
 
-  // Boost slightly when 1h trend is clean (high efficiency ratio), dampen in chop
-  const regimeMult = 0.70 + 0.55 * Math.min(1, eff1h * 1.4);
+  const regimeMult = 0.62 + 0.55 * Math.min(1, eff4h * 1.5);
   score *= regimeMult;
 
-  // Anti-chasing filter: avoid buying extreme overbought or extended > 2.2*ATR above EMA8
-  if (score > 0 && (rsi15 > 77 || priceVsEma8 > Math.max(0.018, 2.2 * a15))) {
-    score *= 0.45;
+  // Pullback-in-trend: reward entries near the 15m mean, penalize extension.
+  const pullLong = score > 0 && distEma21 <= Math.max(0.004, 0.85 * atr15) && distEma21 >= -Math.max(0.010, 1.35 * atr15);
+  const pullShort = score < 0 && distEma21 >= -Math.max(0.004, 0.85 * atr15) && distEma21 <= Math.max(0.010, 1.35 * atr15);
+  const pullbackOk = pullLong || pullShort;
+  if (pullbackOk) score *= 1.12;
+  else score *= 0.62;
+
+  if (score > 0 && (rsi15 > 71 || distEma21 > Math.max(0.016, 1.8 * atr15))) score *= 0.40;
+  if (score < 0 && (rsi15 < 29 || distEma21 < -Math.max(0.016, 1.8 * atr15))) score *= 0.40;
+
+  // Higher timeframes must agree or the setup is treated as noise.
+  if (Math.sign(sRegime) !== 0 && Math.sign(sMom1h) !== 0 && Math.sign(sRegime) !== Math.sign(sMom1h)) {
+    score *= 0.42;
   }
-  if (score < 0 && (rsi15 < 23 || priceVsEma8 < -Math.max(0.018, 2.2 * a15))) {
-    score *= 0.45;
+  if (Math.sign(sMacd) !== 0 && Math.sign(sRegime) !== 0 && Math.sign(sMacd) !== Math.sign(sRegime)) {
+    score *= 0.70;
   }
 
-  // Funding alignment: penalize paying > 0.008%/hr (~70% APR) adverse funding
-  if (score > 0 && fundingHourly > 0.00008) score -= 0.15;
-  if (score < 0 && fundingHourly < -0.00008) score += 0.15;
+  // Funding: skip paying a rich carry against the intended side.
+  if (score > 0 && fundingHourly > 0.00010) score -= 0.16;
+  if (score < 0 && fundingHourly < -0.00010) score += 0.16;
+  if (score > 0 && fundingHourly < -0.00004) score += 0.04;
+  if (score < 0 && fundingHourly > 0.00004) score -= 0.04;
 
-  // Require 1h and 15m agreement for strong signals
-  if (Math.sign(sTrend1h) !== Math.sign(sTrend15)) {
-    score *= 0.55;
-  }
-
-  score = Math.max(-1, Math.min(1, score));
+  score = clamp(score, -1, 1);
 
   return {
     coin,
     markPx,
     score: Number(score.toFixed(4)),
-    atr15: Number(a15.toFixed(5)),
+    atr15: Number(atr15.toFixed(5)),
     rsi15: Number(rsi15.toFixed(1)),
-    eff1h: Number(eff1h.toFixed(2)),
+    regime4h: Number(sRegime.toFixed(3)),
+    eff4h: Number(eff4h.toFixed(2)),
+    pullbackOk,
+    distEma21: Number((distEma21 * 100).toFixed(2)),
     fundingHourly,
-    spread1h: Number((spread1h * 100).toFixed(2)),
+    ret4h: Number((ret4h * 100).toFixed(2)),
     spread15: Number((spread15 * 100).toFixed(2)),
+    reason: pullbackOk ? 'pullback' : 'extended_or_no_pullback',
   };
+}
+
+function applyBtcOverlay(signals) {
+  const btc = signals.find((s) => s.coin === 'BTC');
+  const btcRegime = btc ? btc.regime4h : 0;
+  for (const s of signals) {
+    if (s.coin === 'BTC') continue;
+    if (btcRegime <= -0.45 && s.score > 0) s.score = Number((s.score * 0.35).toFixed(4));
+    if (btcRegime >= 0.45 && s.score < 0) s.score = Number((s.score * 0.35).toFixed(4));
+    if (Math.abs(btcRegime) < 0.18) s.score = Number((s.score * 0.82).toFixed(4));
+  }
+  // Cross-sectional tilt: keep the strongest names in each direction.
+  const ranked = signals.slice().sort((a, b) => b.score - a.score);
+  ranked.forEach((s, i) => {
+    if (s.score > 0) s.score = Number((s.score * (1 - Math.min(0.18, i * 0.03))).toFixed(4));
+  });
+  const rankedShort = signals.slice().sort((a, b) => a.score - b.score);
+  rankedShort.forEach((s, i) => {
+    if (s.score < 0) s.score = Number((s.score * (1 - Math.min(0.18, i * 0.03))).toFixed(4));
+  });
+  return signals;
 }
 
 function decimalsOfStep(stepStr) {
@@ -299,12 +373,17 @@ function decimalsOfStep(stepStr) {
   return idx === -1 ? 0 : s.length - idx - 1;
 }
 
-function formatQty(rawQty, minQtyStr) {
-  const minQty = Number(minQtyStr || '0.0001');
+function qtyStep(inst) {
+  return inst?.qty_increment || inst?.min_qty || '0.0001';
+}
+
+function formatQty(rawQty, inst) {
+  const stepStr = qtyStep(inst);
+  const minQty = Number(inst?.min_qty || stepStr || '0.0001');
   if (!Number.isFinite(rawQty) || rawQty < minQty) return null;
-  const dec = decimalsOfStep(minQtyStr);
+  const dec = decimalsOfStep(stepStr);
   const factor = 10 ** dec;
-  const floored = Math.floor(rawQty * factor) / factor;
+  const floored = Math.floor(rawQty * factor + 1e-12) / factor;
   if (floored < minQty) return null;
   const fixed = floored.toFixed(dec);
   return fixed.includes('.') ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
@@ -314,6 +393,21 @@ function nextClientOrderId(state) {
   state.orderSeq = (state.orderSeq || 0) + 1;
   saveState(state);
   return `mf1.${RACE_COMMIT8}.${state.orderSeq}`;
+}
+
+function filledNotional(res, fallbackUsd, price) {
+  if (!res) return 0;
+  if (res.dryRun) return fallbackUsd;
+  const ord = res.order || res;
+  const filledQty = Number(ord.filled_qty);
+  const fillPx = Number(ord.avg_fill_price || price);
+  if (Number.isFinite(filledQty) && filledQty > 0 && Number.isFinite(fillPx) && fillPx > 0) {
+    return filledQty * fillPx;
+  }
+  if (ord.status === 'accepted' || ord.status === 'filled' || ord.status === 'partially_filled') {
+    return fallbackUsd;
+  }
+  return 0;
 }
 
 async function submitOrder(state, { symbol, side, qty, positionEffect, reason }) {
@@ -348,84 +442,79 @@ async function submitOrder(state, { symbol, side, qty, positionEffect, reason })
       filled_qty: ord.filled_qty,
       avg_fill_price: ord.avg_fill_price,
       status: ord.status,
+      reason: ord.reason,
     });
     return res;
   } catch (err) {
-    log(`ORDER_ERROR (${symbol} ${side} ${qty})`, { message: err.message, details: err.body?.details });
-    // Retry once on volume_cap using max_qty if opening
-    if (err.body?.code === 'volume_cap' && err.body?.details?.max_qty && positionEffect === 'open') {
+    log(`ORDER_ERROR (${symbol} ${side} ${qty})`, { message: err.message, details: err.body?.details, code: err.body?.code });
+    const reasonCode = err.body?.details?.reason || err.body?.code;
+    if (reasonCode === 'volume_cap' && err.body?.details?.max_qty && positionEffect === 'open') {
       const capped = String(err.body.details.max_qty);
       if (Number(capped) > 0) {
-        const retryId = nextClientOrderId(state);
-        const retryPayload = { ...payload, client_order_id: retryId, qty: capped };
+        const retryPayload = { ...payload, client_order_id: nextClientOrderId(state), qty: capped };
         log('ORDER_RETRY_VOLUME_CAP', retryPayload);
-        return predictedFetch('/v1/orders', { method: 'POST', body: JSON.stringify(retryPayload) });
+        try {
+          return await predictedFetch('/v1/orders', { method: 'POST', body: JSON.stringify(retryPayload) });
+        } catch (retryErr) {
+          log('ORDER_RETRY_FAILED', String(retryErr.message || retryErr));
+          return null;
+        }
       }
     }
     return null;
   }
 }
 
-
-async function submitSlicedOrder(state, { symbol, side, totalUsd, price, inst, equity, positionEffect, reason, maxSlices = 8 }) {
+async function submitSlicedOpen(state, { symbol, side, totalUsd, price, inst, equity, reason }) {
   const maxSliceUsd = equity * MAX_ORDER_EQUITY_FRAC;
   let remainingUsd = totalUsd;
   let filledUsd = 0;
-  for (let i = 0; i < maxSlices && remainingUsd >= MIN_NOTIONAL_USD * 0.5; i++) {
+  for (let i = 0; i < 6 && remainingUsd >= MIN_NOTIONAL_USD * 0.45; i++) {
     const sliceUsd = Math.min(remainingUsd, maxSliceUsd);
-    const qtyStr = formatQty(sliceUsd / price, inst?.min_qty);
+    const qtyStr = formatQty(sliceUsd / price, inst);
     if (!qtyStr) break;
     const res = await submitOrder(state, {
       symbol,
       side,
       qty: qtyStr,
-      positionEffect,
+      positionEffect: 'open',
       reason: `${reason}[s${i + 1}]`,
     });
-    if (!res) break;
-    filledUsd += sliceUsd;
+    const got = filledNotional(res, sliceUsd, price);
+    if (got <= 0) break;
+    filledUsd += got;
     remainingUsd -= sliceUsd;
-    if (remainingUsd >= MIN_NOTIONAL_USD * 0.5) await sleep(900);
+    if (remainingUsd >= MIN_NOTIONAL_USD * 0.45) await sleep(ORDER_PAUSE_MS);
   }
   return filledUsd;
 }
 
-async function closePositionSliced(state, sym, p, price, inst, equity, reason) {
+async function closePosition(state, sym, p, reason) {
   const closeSide = p.side === 'long' ? 'sell' : 'buy';
-  const maxSliceUsd = equity * MAX_ORDER_EQUITY_FRAC;
-  const estVal = p.qtyNum * price;
-  if (estVal <= maxSliceUsd) {
-    return submitOrder(state, { symbol: sym, side: closeSide, qty: p.qtyStr, positionEffect: 'close', reason });
-  }
-  let remQty = p.qtyNum;
-  let lastRes = null;
-  for (let i = 0; i < 12 && remQty > 0; i++) {
-    const sliceQty = Math.min(remQty, maxSliceUsd / price);
-    const isLast = remQty - sliceQty <= (Number(inst?.min_qty || 0.001) * 1.5);
-    const qtyStr = isLast ? formatQty(remQty, inst?.min_qty) : formatQty(sliceQty, inst?.min_qty);
-    if (!qtyStr) break;
-    lastRes = await submitOrder(state, {
-      symbol: sym,
-      side: closeSide,
-      qty: qtyStr,
-      positionEffect: 'close',
-      reason: `${reason}[c${i + 1}]`,
-    });
-    if (!lastRes) break;
-    remQty = Math.max(0, remQty - Number(qtyStr));
-    if (remQty > 0) await sleep(900);
-  }
-  return lastRes;
+  return submitOrder(state, {
+    symbol: sym,
+    side: closeSide,
+    qty: p.qtyStr,
+    positionEffect: 'close',
+    reason,
+  });
 }
 
 async function fetchInstrumentsMap() {
-  const doc = await predictedFetch('/v1/instruments?asset_class=crypto&limit=200');
-  const items = doc.items || doc.instruments || (Array.isArray(doc) ? doc : []);
   const map = new Map();
-  for (const it of items) {
-    if (it.symbol && it.symbol.endsWith('-PERP.HYPERLIQUID')) {
-      map.set(it.symbol, it);
+  let cursor = '';
+  for (let page = 0; page < 8; page++) {
+    const qs = new URLSearchParams({ asset_class: 'crypto', limit: '200' });
+    if (cursor) qs.set('cursor', cursor);
+    const doc = await predictedFetch(`/v1/instruments?${qs.toString()}`);
+    const items = doc.items || doc.instruments || (Array.isArray(doc) ? doc : []);
+    for (const it of items) {
+      if (it.symbol && it.symbol.endsWith('-PERP.HYPERLIQUID') && it.tradable !== false) {
+        map.set(it.symbol, it);
+      }
     }
+    if (!doc.has_more || !doc.next_cursor) break;
+    cursor = doc.next_cursor;
   }
   return map;
 }
@@ -435,14 +524,11 @@ async function fetchMarketSnapshot(coins) {
   const ctxByCoin = new Map();
   for (let i = 0; i < meta.universe.length; i++) {
     const name = meta.universe[i].name;
-    if (coins.includes(name)) {
-      ctxByCoin.set(name, ctxs[i]);
-    }
+    if (coins.includes(name)) ctxByCoin.set(name, ctxs[i]);
   }
 
   const now = Date.now();
   const signals = [];
-  // Fetch candles in parallel (2 requests per coin, 14 total -> fast)
   await Promise.all(
     coins.map(async (coin) => {
       const ctx = ctxByCoin.get(coin);
@@ -450,13 +536,21 @@ async function fetchMarketSnapshot(coins) {
       const markPx = Number(ctx.markPx);
       const fundingHourly = Number(ctx.funding || 0);
       const dayVol = Number(ctx.dayNtlVlm || 0);
-      if (!Number.isFinite(markPx) || markPx <= 0 || dayVol < 5_000_000) return;
+      if (!Number.isFinite(markPx) || markPx <= 0 || dayVol < MIN_DAY_VOLUME_USD) return;
       try {
-        const [raw15, raw1h] = await Promise.all([
-          hlInfo({ type: 'candleSnapshot', req: { coin, interval: '15m', startTime: now - 85 * 15 * 60_000, endTime: now } }),
-          hlInfo({ type: 'candleSnapshot', req: { coin, interval: '1h', startTime: now - 50 * 3600_000, endTime: now } }),
+        const [raw15, raw1h, raw4h] = await Promise.all([
+          hlInfo({ type: 'candleSnapshot', req: { coin, interval: '15m', startTime: now - 90 * 15 * 60_000, endTime: now } }),
+          hlInfo({ type: 'candleSnapshot', req: { coin, interval: '1h', startTime: now - 72 * 3600_000, endTime: now } }),
+          hlInfo({ type: 'candleSnapshot', req: { coin, interval: '4h', startTime: now - 80 * 4 * 3600_000, endTime: now } }),
         ]);
-        const sig = computeSignal(coin, markPx, fundingHourly, parseCandles(raw15), parseCandles(raw1h));
+        const sig = computeSignal(
+          coin,
+          markPx,
+          fundingHourly,
+          parseCandles(raw15),
+          parseCandles(raw1h),
+          parseCandles(raw4h),
+        );
         sig.symbol = `${coin}-PERP.HYPERLIQUID`;
         sig.dayVolM = Number((dayVol / 1e6).toFixed(1));
         signals.push(sig);
@@ -465,7 +559,7 @@ async function fetchMarketSnapshot(coins) {
       }
     }),
   );
-  return signals;
+  return applyBtcOverlay(signals);
 }
 
 async function syncOrderSeq(state) {
@@ -490,6 +584,68 @@ async function syncOrderSeq(state) {
   }
 }
 
+function readOpenPositions(posDoc) {
+  const rawPositions = posDoc.items || posDoc.positions || (Array.isArray(posDoc) ? posDoc : []);
+  const openPos = new Map();
+  let grossNotional = 0;
+  let netNotional = 0;
+  for (const p of rawPositions) {
+    const qtyNum = Number(p.qty);
+    if (!Number.isFinite(qtyNum) || qtyNum === 0) continue;
+    if (!String(p.symbol || '').endsWith('-PERP.HYPERLIQUID')) continue;
+    const side = p.side === 'short' || qtyNum < 0 ? 'short' : 'long';
+    const absQtyStr = String(p.qty).replace(/^-/, '');
+    const avgEntry = Number(p.avg_cost || p.avg_entry_price || p.entry_price || 0);
+    const mark = Number(p.mark_price || 0);
+    const signedMv = Number(p.market_value);
+    const mv = Number.isFinite(signedMv) && signedMv !== 0
+      ? Math.abs(signedMv)
+      : Math.abs(qtyNum * (mark || avgEntry || 0));
+    grossNotional += mv;
+    netNotional += side === 'long' ? mv : -mv;
+    openPos.set(p.symbol, {
+      symbol: p.symbol,
+      side,
+      qtyStr: absQtyStr,
+      qtyNum: Math.abs(qtyNum),
+      avgEntry,
+      markPrice: mark,
+      marketValue: mv,
+      unrealizedPnl: Number(p.unrealized_pnl || 0),
+    });
+  }
+  return { openPos, grossNotional, netNotional };
+}
+
+function coinFromSymbol(sym) {
+  return String(sym).replace(/-PERP\.HYPERLIQUID$/, '');
+}
+
+function bookCounts(openPos) {
+  let longAlts = 0;
+  let shortAlts = 0;
+  for (const p of openPos.values()) {
+    const coin = coinFromSymbol(p.symbol);
+    if (CORE_COINS.has(coin)) continue;
+    if (p.side === 'long') longAlts += 1;
+    else shortAlts += 1;
+  }
+  return { longAlts, shortAlts };
+}
+
+function stopDistance(atr) {
+  return clamp(1.55 * (atr || 0.012), 0.009, 0.017);
+}
+
+async function flattenBook(state, openPos, reason) {
+  for (const [sym, p] of openPos.entries()) {
+    await closePosition(state, sym, p, `${reason}_${coinFromSymbol(sym)}`);
+    delete state.positions[sym];
+    state.cooldownUntil[sym] = Date.now() + 2 * 3600_000;
+    await sleep(ORDER_PAUSE_MS);
+  }
+}
+
 async function runCycle(state, instMap) {
   const [account, posDoc] = await Promise.all([
     predictedFetch('/v1/account'),
@@ -501,7 +657,6 @@ async function runCycle(state, instMap) {
     return;
   }
 
-  // UTC daily tracking for MPPM(gamma=10) drawdown protection
   const today = utcDayKey();
   if (state.utcDay !== today || state.utcDayStartEquity == null) {
     state.utcDay = today;
@@ -509,95 +664,68 @@ async function runCycle(state, instMap) {
     state.utcDayPeakEquity = equity;
     state.dailyHalted = false;
   }
-  if (equity > state.utcDayPeakEquity) state.utcDayPeakEquity = equity;
+  if (equity > (state.utcDayPeakEquity || 0)) state.utcDayPeakEquity = equity;
+
   const dayRet = (equity - state.utcDayStartEquity) / state.utcDayStartEquity;
-  const dayFromPeak = (equity - state.utcDayPeakEquity) / state.utcDayPeakEquity;
-  const lockProfitsTight = dayRet >= DAILY_PROFIT_LOCK_TRIGGER && dayFromPeak <= -DAILY_PROFIT_PULLBACK;
+  const dayPeakRet = state.utcDayStartEquity > 0
+    ? (state.utcDayPeakEquity - state.utcDayStartEquity) / state.utcDayStartEquity
+    : 0;
+  const dayFromPeak = state.utcDayPeakEquity > 0
+    ? (equity - state.utcDayPeakEquity) / state.utcDayPeakEquity
+    : 0;
 
-  // Active crypto perp positions
-  const rawPositions = posDoc.items || posDoc.positions || (Array.isArray(posDoc) ? posDoc : []);
-  const openPos = new Map();
-  let grossNotional = 0;
-  for (const p of rawPositions) {
-    const qtyNum = Number(p.qty);
-    if (!Number.isFinite(qtyNum) || qtyNum === 0) continue;
-    if (!String(p.symbol || '').endsWith('-PERP.HYPERLIQUID')) continue;
-    const side = p.side === 'short' || qtyNum < 0 ? 'short' : 'long';
-    const absQtyStr = String(p.qty).replace(/^-/, '');
-    const avgEntry = Number(p.avg_cost || p.avg_entry_price || p.entry_price || 0);
-    const mv = Math.abs(Number(p.market_value ?? p.cost_basis ?? 0)) || Math.abs(qtyNum * Number(p.mark_price || p.avg_cost || 0));
-    grossNotional += mv;
-    openPos.set(p.symbol, {
-      symbol: p.symbol,
-      side,
-      qtyStr: absQtyStr,
-      qtyNum: Math.abs(qtyNum),
-      avgEntry,
-      marketValue: mv,
-      unrealizedPnl: Number(p.unrealized_pnl || 0),
-    });
-  }
+  let { openPos, grossNotional, netNotional } = readOpenPositions(posDoc);
 
-  // Clean up closed positions from state
   for (const sym of Object.keys(state.positions)) {
     if (!openPos.has(sym)) delete state.positions[sym];
   }
 
-  const tradableCoins = TARGET_COINS.filter((c) => instMap.has(`${c}-PERP.HYPERLIQUID`));
-  const signals = await fetchMarketSnapshot(tradableCoins);
+  const listed = TARGET_COINS.filter((c) => instMap.size === 0 || instMap.has(`${c}-PERP.HYPERLIQUID`));
+  const signals = await fetchMarketSnapshot(listed.length ? listed : TARGET_COINS);
   const sigBySym = new Map(signals.map((s) => [s.symbol, s]));
 
   log('TICK', {
     equity: Number(equity.toFixed(2)),
     dayRetPct: Number((dayRet * 100).toFixed(2)),
+    dayPeakPct: Number((dayPeakRet * 100).toFixed(2)),
     grossLev: Number((grossNotional / equity).toFixed(2)),
+    netLev: Number((netNotional / equity).toFixed(2)),
     openCount: openPos.size,
     dailyHalted: state.dailyHalted,
     topSignals: signals
       .slice()
       .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
-      .slice(0, 4)
-      .map((s) => `${s.coin}:${s.score}(rsi=${s.rsi15},atr=${(s.atr15 * 100).toFixed(2)}%)`),
+      .slice(0, 5)
+      .map((s) => `${s.coin}:${s.score}(${s.reason},rsi=${s.rsi15})`),
   });
 
-  // 1a. MPPM(gamma=10) HARD UTC Daily Profit Bank (+8%) & Trailing Daily Profit Bank
-  const dayPeakRet = state.utcDayStartEquity > 0 ? (state.utcDayPeakEquity - state.utcDayStartEquity) / state.utcDayStartEquity : 0;
   const hitHardBank = dayRet >= DAILY_PROFIT_BANK;
-  const hitTrailBank = dayPeakRet >= DAILY_PROFIT_LOCK_TRIGGER && (dayPeakRet - dayRet) >= DAILY_PROFIT_PULLBACK && dayRet > 0.015;
+  const hitTrailBank = dayPeakRet >= DAILY_TRAIL_ARM && (dayPeakRet - dayRet) >= DAILY_TRAIL_GIVEBACK && dayRet > 0.012;
   if ((hitHardBank || hitTrailBank) && !state.dailyHalted) {
     state.dailyHalted = true;
     const bankReason = hitHardBank
       ? `daily_profit_bank(+${(dayRet * 100).toFixed(2)}%)`
-      : `daily_profit_trail_bank(peak=+${(dayPeakRet * 100).toFixed(2)}%,now=+${(dayRet * 100).toFixed(2)}%)`;
+      : `daily_profit_trail(peak=+${(dayPeakRet * 100).toFixed(2)}%,now=+${(dayRet * 100).toFixed(2)}%)`;
     log('DAILY_PROFIT_BANK_TRIGGERED', { reason: bankReason, equity });
-    for (const [sym, p] of openPos.entries()) {
-      const px = sigBySym.get(sym)?.markPx || p.avgEntry || 1;
-      await closePositionSliced(state, sym, p, px, instMap.get(sym), equity, bankReason);
-      delete state.positions[sym];
-    }
+    await flattenBook(state, openPos, bankReason);
     saveState(state);
     return;
   }
 
-  // 1b. Daily drawdown circuit breaker — flatten ALL to protect MPPM(gamma=10)
   if (dayRet <= DAILY_LOSS_STOP && !state.dailyHalted) {
     state.dailyHalted = true;
     log('DAILY_LOSS_STOP_TRIGGERED', { dayRetPct: (dayRet * 100).toFixed(2), equity });
-    for (const [sym, p] of openPos.entries()) {
-      const px = sigBySym.get(sym)?.markPx || p.avgEntry || 1;
-      await closePositionSliced(state, sym, p, px, instMap.get(sym), equity, `daily_loss_stop_close_${sym}`);
-      delete state.positions[sym];
-      state.cooldownUntil[sym] = Date.now() + 2 * 3600_000;
-    }
+    await flattenBook(state, openPos, 'daily_loss_stop');
     saveState(state);
     return;
   }
 
-  // 2. Manage existing positions (stops, breakeven, partial TP, trailing stop, reversal)
-  for (const [sym, p] of openPos.entries()) {
+  const tighten = dayRet >= DAILY_DERISK || dayFromPeak <= -0.008;
+
+  for (const [sym, p] of [...openPos.entries()]) {
     const sig = sigBySym.get(sym);
-    if (!sig) continue;
-    const price = sig.markPx;
+    const price = sig?.markPx || p.markPrice || p.avgEntry;
+    if (!price) continue;
     const entry = p.avgEntry > 0 ? p.avgEntry : price;
     const meta = state.positions[sym] || {
       side: p.side,
@@ -608,109 +736,86 @@ async function runCycle(state, instMap) {
     };
     meta.side = p.side;
     meta.entryPrice = entry;
-    if (p.side === 'long') {
-      meta.peakPrice = Math.max(meta.peakPrice || price, price);
-    } else {
-      meta.peakPrice = Math.min(meta.peakPrice || price, price);
-    }
+    if (p.side === 'long') meta.peakPrice = Math.max(meta.peakPrice || price, price);
+    else meta.peakPrice = Math.min(meta.peakPrice || price, price);
     state.positions[sym] = meta;
 
     const pnlPct = p.side === 'long' ? (price - entry) / entry : (entry - price) / entry;
     const peakPnlPct = p.side === 'long' ? (meta.peakPrice - entry) / entry : (entry - meta.peakPrice) / entry;
-    const fromPeakPct = p.side === 'long' ? (price - meta.peakPrice) / meta.peakPrice : (meta.peakPrice - price) / meta.peakPrice;
+    const fromPeakPct = p.side === 'long'
+      ? (price - meta.peakPrice) / meta.peakPrice
+      : (meta.peakPrice - price) / meta.peakPrice;
 
-    const atr = sig.atr15 || 0.012;
-    const stopDist = Math.max(0.011, Math.min(0.024, 1.8 * atr));
-    const trailDist = lockProfitsTight
-      ? 0.006
+    const atr = sig?.atr15 || 0.012;
+    const stopDist = stopDistance(atr);
+    const trailDist = tighten
+      ? 0.0055
       : meta.partialTaken
-        ? Math.max(0.0075, 1.0 * atr)
-        : Math.max(0.009, 1.3 * atr);
+        ? Math.max(0.0065, 0.95 * atr)
+        : Math.max(0.008, 1.15 * atr);
 
-    const closeSide = p.side === 'long' ? 'sell' : 'buy';
     let closeReason = null;
+    const heldMs = Date.now() - (meta.openedAt || Date.now());
 
     if (pnlPct <= -stopDist) {
       closeReason = `stop_loss(${(pnlPct * 100).toFixed(2)}%)`;
-    } else if (peakPnlPct >= 0.020 && fromPeakPct <= -trailDist) {
+    } else if (peakPnlPct >= 0.014 && fromPeakPct <= -trailDist) {
       closeReason = `trailing_stop(pnl=${(pnlPct * 100).toFixed(2)}%,peak=${(peakPnlPct * 100).toFixed(2)}%)`;
-    } else if (peakPnlPct >= 0.012 && pnlPct <= 0.0025) {
+    } else if (peakPnlPct >= 0.009 && pnlPct <= 0.0015) {
       closeReason = `breakeven_ratchet(peak=${(peakPnlPct * 100).toFixed(2)}%)`;
-    } else if (p.side === 'long' && sig.score <= EXIT_SCORE_THRESHOLD) {
-      closeReason = `signal_reversal(score=${sig.score})`;
-    } else if (p.side === 'short' && sig.score >= -EXIT_SCORE_THRESHOLD) {
-      closeReason = `signal_reversal(score=${sig.score})`;
+    } else if (heldMs >= TIME_STOP_MS && pnlPct < 0.0035) {
+      closeReason = `time_stop(held_h=${(heldMs / 3600_000).toFixed(1)},pnl=${(pnlPct * 100).toFixed(2)}%)`;
+    } else if (sig && p.side === 'long' && sig.score <= -EXIT_SCORE) {
+      closeReason = `trend_fail(score=${sig.score})`;
+    } else if (sig && p.side === 'short' && sig.score >= EXIT_SCORE) {
+      closeReason = `trend_fail(score=${sig.score})`;
+    } else if (sig && pnlPct < 0 && p.side === 'long' && sig.spread15 < -0.12 && sig.rsi15 < 46) {
+      closeReason = `loser_cut_15m(rsi=${sig.rsi15})`;
+    } else if (sig && pnlPct < 0 && p.side === 'short' && sig.spread15 > 0.12 && sig.rsi15 > 54) {
+      closeReason = `loser_cut_15m(rsi=${sig.rsi15})`;
     }
 
     if (closeReason) {
-      await closePositionSliced(state, sym, p, price, instMap.get(sym), equity, closeReason);
+      await closePosition(state, sym, p, closeReason);
       delete state.positions[sym];
       state.cooldownUntil[sym] = Date.now() + SYMBOL_COOLDOWN_MS;
       grossNotional = Math.max(0, grossNotional - p.marketValue);
+      netNotional += p.side === 'long' ? -p.marketValue : p.marketValue;
       openPos.delete(sym);
+      await sleep(ORDER_PAUSE_MS);
       continue;
     }
 
-    // Partial take-profit at +3.5% gain (trim 40% to bank UTC daily profit)
-    if (!meta.partialTaken && pnlPct >= 0.035) {
+    if (!meta.partialTaken && pnlPct >= 0.020) {
       const inst = instMap.get(sym);
-      const trimQty = formatQty(p.qtyNum * 0.4, inst?.min_qty);
+      const trimQty = formatQty(p.qtyNum * 0.33, inst);
       if (trimQty && Number(trimQty) > 0 && Number(trimQty) < p.qtyNum) {
         const res = await submitOrder(state, {
           symbol: sym,
-          side: closeSide,
+          side: p.side === 'long' ? 'sell' : 'buy',
           qty: trimQty,
           positionEffect: 'close',
-          reason: `partial_tp_40pct(${(pnlPct * 100).toFixed(2)}%)`,
+          reason: `partial_tp_33pct(${(pnlPct * 100).toFixed(2)}%)`,
         });
         if (res) {
           meta.partialTaken = true;
           state.positions[sym] = meta;
         }
-      }
-    }
-
-    // Scale up existing aligned position toward target conviction size (up to MAX_SYMBOL_EQUITY_FRAC via slices)
-    if (!state.dailyHalted && pnlPct >= -0.004 && p.marketValue < equity * (MAX_SYMBOL_EQUITY_FRAC - 0.15)) {
-      const strongAligned =
-        (p.side === 'long' && sig.score >= 0.45) ||
-        (p.side === 'short' && sig.score <= -0.45);
-      if (strongAligned && grossNotional < equity * (MAX_GROSS_LEVERAGE - 0.15)) {
-        const inst = instMap.get(sym);
-        const convictionFrac = Math.min(MAX_SYMBOL_EQUITY_FRAC, 0.85 + (Math.abs(sig.score) - 0.40) * 1.8);
-        const targetPosUsd = equity * convictionFrac;
-        const addUsd = Math.min(
-          targetPosUsd - p.marketValue,
-          equity * MAX_GROSS_LEVERAGE - grossNotional,
-        );
-        if (addUsd >= MIN_NOTIONAL_USD) {
-          const openSide = p.side === 'long' ? 'buy' : 'sell';
-          const filled = await submitSlicedOrder(state, {
-            symbol: sym,
-            side: openSide,
-            totalUsd: addUsd,
-            price,
-            inst,
-            equity,
-            positionEffect: 'open',
-            reason: `scale_up(score=${sig.score},pnl=${(pnlPct * 100).toFixed(2)}%)`,
-            maxSlices: 5,
-          });
-          if (filled > 0) grossNotional += filled;
-        }
+        await sleep(ORDER_PAUSE_MS);
       }
     }
   }
 
-  // 3. New entries if not halted
   if (state.dailyHalted) {
     saveState(state);
     return;
   }
 
   const nowMs = Date.now();
+  const sizeScale = dayRet >= DAILY_DERISK ? 0.50 : 1.0;
   const candidates = signals
-    .filter((s) => Math.abs(s.score) >= ENTRY_SCORE_THRESHOLD)
+    .filter((s) => Math.abs(s.score) >= ENTRY_SCORE)
+    .filter((s) => s.pullbackOk)
     .filter((s) => !openPos.has(s.symbol))
     .filter((s) => (state.cooldownUntil[s.symbol] || 0) <= nowMs)
     .sort((a, b) => Math.abs(b.score) - Math.abs(a.score));
@@ -720,32 +825,51 @@ async function runCycle(state, instMap) {
     const remGross = equity * MAX_GROSS_LEVERAGE - grossNotional;
     if (remGross < MIN_NOTIONAL_USD) break;
 
-    const atr = sig.atr15 || 0.012;
-    const stopDist = Math.max(0.011, Math.min(0.024, 1.8 * atr));
-    // Volatility-targeted notional scaled by signal conviction (sliced below 25% per-order cap)
-    const conviction = Math.min(1.60, 0.85 + (Math.abs(sig.score) - ENTRY_SCORE_THRESHOLD) * 1.8);
-    let targetUsd = (equity * RISK_PER_TRADE_FRAC / stopDist) * conviction;
-    targetUsd = Math.min(targetUsd, equity * MAX_SYMBOL_EQUITY_FRAC, remGross);
+    const wantLong = sig.score > 0;
+    const projectedNet = netNotional + (wantLong ? 1 : -1) * Math.min(remGross, equity * MAX_SYMBOL_EQUITY_FRAC);
+    if (Math.abs(projectedNet) > equity * MAX_NET_LEVERAGE && Math.sign(projectedNet) === (wantLong ? 1 : -1)
+      && Math.abs(netNotional) > equity * 0.8) {
+      continue;
+    }
 
+    const { longAlts, shortAlts } = bookCounts(openPos);
+    if (!CORE_COINS.has(sig.coin)) {
+      if (wantLong && longAlts >= MAX_SAME_SIDE_ALTS) continue;
+      if (!wantLong && shortAlts >= MAX_SAME_SIDE_ALTS) continue;
+    }
+
+    const stopDist = stopDistance(sig.atr15);
+    const conviction = clamp(0.72 + (Math.abs(sig.score) - ENTRY_SCORE) * 0.9, 0.72, 1.05);
+    let targetUsd = (equity * RISK_PER_TRADE_FRAC * sizeScale / stopDist) * conviction;
+    targetUsd = Math.min(targetUsd, equity * MAX_SYMBOL_EQUITY_FRAC * sizeScale, remGross);
+
+    const roomNet = wantLong
+      ? equity * MAX_NET_LEVERAGE - netNotional
+      : equity * MAX_NET_LEVERAGE + netNotional;
+    targetUsd = Math.min(targetUsd, Math.max(0, roomNet));
     if (targetUsd < MIN_NOTIONAL_USD) continue;
+
     const inst = instMap.get(sig.symbol);
-    const side = sig.score > 0 ? 'buy' : 'sell';
-    const filledUsd = await submitSlicedOrder(state, {
+    const side = wantLong ? 'buy' : 'sell';
+    const filledUsd = await submitSlicedOpen(state, {
       symbol: sig.symbol,
       side,
       totalUsd: targetUsd,
       price: sig.markPx,
       inst,
       equity,
-      positionEffect: 'open',
-      reason: `entry(score=${sig.score},rsi=${sig.rsi15},atr=${(atr * 100).toFixed(2)}%,usd=${Math.round(targetUsd)})`,
-      maxSlices: 7,
+      reason: `entry(score=${sig.score},rsi=${sig.rsi15},atr=${((sig.atr15 || 0) * 100).toFixed(2)}%,usd=${Math.round(targetUsd)})`,
     });
     if (filledUsd > 0) {
       grossNotional += filledUsd;
-      openPos.set(sig.symbol, { symbol: sig.symbol, side: side === 'buy' ? 'long' : 'short', marketValue: targetUsd });
+      netNotional += wantLong ? filledUsd : -filledUsd;
+      openPos.set(sig.symbol, {
+        symbol: sig.symbol,
+        side: wantLong ? 'long' : 'short',
+        marketValue: filledUsd,
+      });
       state.positions[sig.symbol] = {
-        side: side === 'buy' ? 'long' : 'short',
+        side: wantLong ? 'long' : 'short',
         entryPrice: sig.markPx,
         peakPrice: sig.markPx,
         partialTaken: false,
@@ -757,8 +881,41 @@ async function runCycle(state, instMap) {
   saveState(state);
 }
 
+async function smokeSignals() {
+  log('SIGNAL_SMOKE: fetching Hyperliquid snapshot');
+  const signals = await fetchMarketSnapshot(TARGET_COINS);
+  const rows = signals
+    .slice()
+    .sort((a, b) => Math.abs(b.score) - Math.abs(a.score))
+    .map((s) => ({
+      coin: s.coin,
+      score: s.score,
+      reason: s.reason,
+      rsi15: s.rsi15,
+      atr15: s.atr15,
+      regime4h: s.regime4h,
+      pullbackOk: s.pullbackOk,
+      distEma21: s.distEma21,
+      ret4h: s.ret4h,
+      funding: s.fundingHourly,
+      volM: s.dayVolM,
+      mark: s.markPx,
+    }));
+  console.log(JSON.stringify({ count: rows.length, signals: rows }, null, 2));
+  const tagged = `mf1.${RACE_COMMIT8}.1`;
+  if (!/^mf1\.[0-9a-f]{8}\.[0-9]+$/.test(tagged)) {
+    throw new Error(`tag format broken: ${tagged}`);
+  }
+  log(`tag sample ${tagged}`);
+}
+
 async function main() {
-  log(`Neovarch Crypto starting (commit8=${RACE_COMMIT8}, dryRun=${DRY_RUN}, once=${ONCE})`);
+  if (SIGNAL_SMOKE) {
+    await smokeSignals();
+    return;
+  }
+
+  log(`Neovarch Crypto TideLock starting (commit8=${RACE_COMMIT8}, dryRun=${DRY_RUN}, once=${ONCE})`);
   const state = loadState();
   await syncOrderSeq(state);
   let instMap = await fetchInstrumentsMap();
