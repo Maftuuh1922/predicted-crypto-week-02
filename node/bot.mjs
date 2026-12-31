@@ -305,7 +305,8 @@ function formatQty(rawQty, minQtyStr) {
   const factor = 10 ** dec;
   const floored = Math.floor(rawQty * factor) / factor;
   if (floored < minQty) return null;
-  return floored.toFixed(dec).replace(/\.?0+$/, '') || '0';
+  const fixed = floored.toFixed(dec);
+  return fixed.includes('.') ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
 }
 
 function nextClientOrderId(state) {
@@ -470,8 +471,8 @@ async function runCycle(state, instMap) {
     if (!String(p.symbol || '').endsWith('-PERP.HYPERLIQUID')) continue;
     const side = p.side === 'short' || qtyNum < 0 ? 'short' : 'long';
     const absQtyStr = String(p.qty).replace(/^-/, '');
-    const avgEntry = Number(p.avg_entry_price || p.entry_price || 0);
-    const mv = Math.abs(Number(p.market_value || 0));
+    const avgEntry = Number(p.avg_cost || p.avg_entry_price || p.entry_price || 0);
+    const mv = Math.abs(Number(p.market_value ?? p.cost_basis ?? 0)) || Math.abs(qtyNum * Number(p.mark_price || p.avg_cost || 0));
     grossNotional += mv;
     openPos.set(p.symbol, {
       symbol: p.symbol,

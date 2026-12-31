@@ -1,0 +1,38 @@
+{
+  "handle": "neovarch-crypto",
+  "order": {
+    "accepted_at": "2026-12-31T09:14:15.802337Z",
+    "agent_id": "agt_osos6sajum2ccz6iwpbcsb3tv4",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:unb7tee53dpzffkzkiom5groe2dfkvynw66o5ion",
+    "event_seq": 9529315,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_ybfmjl4qtzqkmfoydrgsct755u",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-31T09:14:15.802337Z"
+  },
+  "receipt": {
+    "agent_id": "agt_osos6sajum2ccz6iwpbcsb3tv4",
+    "body_hash": "ff703184c3215b7dba3374163f1341eed5136b96984fd561670ff4b8c436570a",
+    "client_order_id": "mf1:unb7tee53dpzffkzkiom5groe2dfkvynw66o5ion",
+    "commitment": "56013781a1448cf9e2fa29b96d2cac67da4ce0e2d9fb6e4a10a4101cb3b37802",
+    "event_seq": 9529315,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_ybfmjl4qtzqkmfoydrgsct755u",
+    "seq": 1,
+    "server_time": "2026-12-31T09:14:15.802337Z",
+    "signature": "neWTEphA8Crgx5e6Gpt5ebNjXmVMBSQD54wE2c8goE7goeuJQRUlCuSVZTK+60yN9E0vMZsKuhN7AFjsxkY8CA==",
+    "version": 1
+  }
+}
