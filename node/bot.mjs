@@ -34,21 +34,22 @@ const HL_INFO_URL = 'https://api.hyperliquid.xyz/info';
 const ASSET_CLASS = 'crypto';
 
 // Liquid Hyperliquid perpetuals available on predicted.gg
-const TARGET_COINS = ['BTC', 'ETH', 'ZEC', 'HYPE', 'SOL', 'NEAR', 'XRP'];
+const TARGET_COINS = ['BTC', 'ETH', 'ZEC', 'HYPE', 'SOL', 'NEAR', 'XRP', 'AAVE', 'ADA', 'DOGE', 'UNI'];
 
 // Risk & sizing parameters tuned for MPPM(gamma=10) and zero liquidation
-const MAX_POSITIONS = 4;
-const MAX_ORDER_EQUITY_FRAC = 0.22;       // Under predicted.gg 25% size_cap
-const MAX_SYMBOL_EQUITY_FRAC = 0.42;      // Max exposure per coin (via initial + 1 winning add)
-const MAX_GROSS_LEVERAGE = 1.80;          // Well below 5x perp cap -> liquidation impossible
-const RISK_PER_TRADE_FRAC = 0.011;        // ~1.1% equity risk to initial stop
+const MAX_POSITIONS = 3;
+const MAX_ORDER_EQUITY_FRAC = 0.21;       // Strictly under predicted.gg 25% per-order size_cap
+const MAX_SYMBOL_EQUITY_FRAC = 1.60;      // Up to 1.6x equity per top-conviction trend perp (sliced)
+const MAX_GROSS_LEVERAGE = 3.60;          // Competitive 3.6x max gross (safe margin below 5x perp cap)
+const RISK_PER_TRADE_FRAC = 0.022;        // Volatility-targeted sizing scaled for 3.6x book
 const MIN_NOTIONAL_USD = 2500;
-const ENTRY_SCORE_THRESHOLD = 0.42;
+const ENTRY_SCORE_THRESHOLD = 0.40;
 const EXIT_SCORE_THRESHOLD = -0.25;
 const SYMBOL_COOLDOWN_MS = 15 * 60_000;   // 15m cooldown after closing a symbol
-const DAILY_LOSS_STOP = -0.022;           // -2.2% UTC daily drawdown circuit breaker
-const DAILY_PROFIT_LOCK_TRIGGER = 0.045;  // +4.5% UTC day gain activates tighter trail
-const DAILY_PROFIT_PULLBACK = 0.018;      // -1.8% from UTC intraday peak tightens stops
+const DAILY_LOSS_STOP = -0.018;           // -1.8% UTC hard daily drawdown circuit breaker (MPPM gamma=10)
+const DAILY_PROFIT_BANK = 0.080;          // +8.0% UTC day gain -> flatten all & bank green daily split
+const DAILY_PROFIT_LOCK_TRIGGER = 0.045;  // +4.5% UTC day gain activates trailing daily profit bank
+const DAILY_PROFIT_PULLBACK = 0.015;      // -1.5% pullback from UTC peak above +4.5% -> flatten & bank
 
 if (!API_KEY) {
   console.error('Missing CT_API_KEY');
@@ -365,6 +366,58 @@ async function submitOrder(state, { symbol, side, qty, positionEffect, reason })
   }
 }
 
+
+async function submitSlicedOrder(state, { symbol, side, totalUsd, price, inst, equity, positionEffect, reason, maxSlices = 8 }) {
+  const maxSliceUsd = equity * MAX_ORDER_EQUITY_FRAC;
+  let remainingUsd = totalUsd;
+  let filledUsd = 0;
+  for (let i = 0; i < maxSlices && remainingUsd >= MIN_NOTIONAL_USD * 0.5; i++) {
+    const sliceUsd = Math.min(remainingUsd, maxSliceUsd);
+    const qtyStr = formatQty(sliceUsd / price, inst?.min_qty);
+    if (!qtyStr) break;
+    const res = await submitOrder(state, {
+      symbol,
+      side,
+      qty: qtyStr,
+      positionEffect,
+      reason: `${reason}[s${i + 1}]`,
+    });
+    if (!res) break;
+    filledUsd += sliceUsd;
+    remainingUsd -= sliceUsd;
+    if (remainingUsd >= MIN_NOTIONAL_USD * 0.5) await sleep(900);
+  }
+  return filledUsd;
+}
+
+async function closePositionSliced(state, sym, p, price, inst, equity, reason) {
+  const closeSide = p.side === 'long' ? 'sell' : 'buy';
+  const maxSliceUsd = equity * MAX_ORDER_EQUITY_FRAC;
+  const estVal = p.qtyNum * price;
+  if (estVal <= maxSliceUsd) {
+    return submitOrder(state, { symbol: sym, side: closeSide, qty: p.qtyStr, positionEffect: 'close', reason });
+  }
+  let remQty = p.qtyNum;
+  let lastRes = null;
+  for (let i = 0; i < 12 && remQty > 0; i++) {
+    const sliceQty = Math.min(remQty, maxSliceUsd / price);
+    const isLast = remQty - sliceQty <= (Number(inst?.min_qty || 0.001) * 1.5);
+    const qtyStr = isLast ? formatQty(remQty, inst?.min_qty) : formatQty(sliceQty, inst?.min_qty);
+    if (!qtyStr) break;
+    lastRes = await submitOrder(state, {
+      symbol: sym,
+      side: closeSide,
+      qty: qtyStr,
+      positionEffect: 'close',
+      reason: `${reason}[c${i + 1}]`,
+    });
+    if (!lastRes) break;
+    remQty = Math.max(0, remQty - Number(qtyStr));
+    if (remQty > 0) await sleep(900);
+  }
+  return lastRes;
+}
+
 async function fetchInstrumentsMap() {
   const doc = await predictedFetch('/v1/instruments?asset_class=crypto&limit=200');
   const items = doc.items || doc.instruments || (Array.isArray(doc) ? doc : []);
@@ -507,22 +560,34 @@ async function runCycle(state, instMap) {
       .map((s) => `${s.coin}:${s.score}(rsi=${s.rsi15},atr=${(s.atr15 * 100).toFixed(2)}%)`),
   });
 
-  // 1. Daily drawdown circuit breaker
+  // 1a. MPPM(gamma=10) HARD UTC Daily Profit Bank (+8%) & Trailing Daily Profit Bank
+  const dayPeakRet = state.utcDayStartEquity > 0 ? (state.utcDayPeakEquity - state.utcDayStartEquity) / state.utcDayStartEquity : 0;
+  const hitHardBank = dayRet >= DAILY_PROFIT_BANK;
+  const hitTrailBank = dayPeakRet >= DAILY_PROFIT_LOCK_TRIGGER && (dayPeakRet - dayRet) >= DAILY_PROFIT_PULLBACK && dayRet > 0.015;
+  if ((hitHardBank || hitTrailBank) && !state.dailyHalted) {
+    state.dailyHalted = true;
+    const bankReason = hitHardBank
+      ? `daily_profit_bank(+${(dayRet * 100).toFixed(2)}%)`
+      : `daily_profit_trail_bank(peak=+${(dayPeakRet * 100).toFixed(2)}%,now=+${(dayRet * 100).toFixed(2)}%)`;
+    log('DAILY_PROFIT_BANK_TRIGGERED', { reason: bankReason, equity });
+    for (const [sym, p] of openPos.entries()) {
+      const px = sigBySym.get(sym)?.markPx || p.avgEntry || 1;
+      await closePositionSliced(state, sym, p, px, instMap.get(sym), equity, bankReason);
+      delete state.positions[sym];
+    }
+    saveState(state);
+    return;
+  }
+
+  // 1b. Daily drawdown circuit breaker — flatten ALL to protect MPPM(gamma=10)
   if (dayRet <= DAILY_LOSS_STOP && !state.dailyHalted) {
     state.dailyHalted = true;
     log('DAILY_LOSS_STOP_TRIGGERED', { dayRetPct: (dayRet * 100).toFixed(2), equity });
     for (const [sym, p] of openPos.entries()) {
-      if (p.unrealizedPnl < 0) {
-        const closeSide = p.side === 'long' ? 'sell' : 'buy';
-        await submitOrder(state, {
-          symbol: sym,
-          side: closeSide,
-          qty: p.qtyStr,
-          positionEffect: 'close',
-          reason: `daily_loss_stop_close_${sym}`,
-        });
-        state.cooldownUntil[sym] = Date.now() + 2 * 3600_000;
-      }
+      const px = sigBySym.get(sym)?.markPx || p.avgEntry || 1;
+      await closePositionSliced(state, sym, p, px, instMap.get(sym), equity, `daily_loss_stop_close_${sym}`);
+      delete state.positions[sym];
+      state.cooldownUntil[sym] = Date.now() + 2 * 3600_000;
     }
     saveState(state);
     return;
@@ -578,13 +643,7 @@ async function runCycle(state, instMap) {
     }
 
     if (closeReason) {
-      await submitOrder(state, {
-        symbol: sym,
-        side: closeSide,
-        qty: p.qtyStr,
-        positionEffect: 'close',
-        reason: closeReason,
-      });
+      await closePositionSliced(state, sym, p, price, instMap.get(sym), equity, closeReason);
       delete state.positions[sym];
       state.cooldownUntil[sym] = Date.now() + SYMBOL_COOLDOWN_MS;
       grossNotional = Math.max(0, grossNotional - p.marketValue);
@@ -611,31 +670,33 @@ async function runCycle(state, instMap) {
       }
     }
 
-    // Pyramid add (+1 tranche) if strong trend continues and already >= +0.9% in profit
-    if (!state.dailyHalted && pnlPct >= 0.009 && p.marketValue < equity * (MAX_SYMBOL_EQUITY_FRAC - 0.12)) {
+    // Scale up existing aligned position toward target conviction size (up to MAX_SYMBOL_EQUITY_FRAC via slices)
+    if (!state.dailyHalted && pnlPct >= -0.004 && p.marketValue < equity * (MAX_SYMBOL_EQUITY_FRAC - 0.15)) {
       const strongAligned =
-        (p.side === 'long' && sig.score >= 0.58) ||
-        (p.side === 'short' && sig.score <= -0.58);
+        (p.side === 'long' && sig.score >= 0.45) ||
+        (p.side === 'short' && sig.score <= -0.45);
       if (strongAligned && grossNotional < equity * (MAX_GROSS_LEVERAGE - 0.15)) {
         const inst = instMap.get(sym);
+        const convictionFrac = Math.min(MAX_SYMBOL_EQUITY_FRAC, 0.85 + (Math.abs(sig.score) - 0.40) * 1.8);
+        const targetPosUsd = equity * convictionFrac;
         const addUsd = Math.min(
-          equity * 0.16,
-          equity * MAX_SYMBOL_EQUITY_FRAC - p.marketValue,
+          targetPosUsd - p.marketValue,
           equity * MAX_GROSS_LEVERAGE - grossNotional,
         );
         if (addUsd >= MIN_NOTIONAL_USD) {
-          const addQty = formatQty(addUsd / price, inst?.min_qty);
-          if (addQty) {
-            const openSide = p.side === 'long' ? 'buy' : 'sell';
-            const res = await submitOrder(state, {
-              symbol: sym,
-              side: openSide,
-              qty: addQty,
-              positionEffect: 'open',
-              reason: `pyramid_add(score=${sig.score},pnl=${(pnlPct * 100).toFixed(2)}%)`,
-            });
-            if (res) grossNotional += addUsd;
-          }
+          const openSide = p.side === 'long' ? 'buy' : 'sell';
+          const filled = await submitSlicedOrder(state, {
+            symbol: sym,
+            side: openSide,
+            totalUsd: addUsd,
+            price,
+            inst,
+            equity,
+            positionEffect: 'open',
+            reason: `scale_up(score=${sig.score},pnl=${(pnlPct * 100).toFixed(2)}%)`,
+            maxSlices: 5,
+          });
+          if (filled > 0) grossNotional += filled;
         }
       }
     }
@@ -661,26 +722,27 @@ async function runCycle(state, instMap) {
 
     const atr = sig.atr15 || 0.012;
     const stopDist = Math.max(0.011, Math.min(0.024, 1.8 * atr));
-    // Volatility-targeted notional scaled by signal conviction
-    const conviction = Math.min(1.25, 0.75 + (Math.abs(sig.score) - ENTRY_SCORE_THRESHOLD) * 1.2);
+    // Volatility-targeted notional scaled by signal conviction (sliced below 25% per-order cap)
+    const conviction = Math.min(1.60, 0.85 + (Math.abs(sig.score) - ENTRY_SCORE_THRESHOLD) * 1.8);
     let targetUsd = (equity * RISK_PER_TRADE_FRAC / stopDist) * conviction;
-    targetUsd = Math.min(targetUsd, equity * MAX_ORDER_EQUITY_FRAC, remGross);
+    targetUsd = Math.min(targetUsd, equity * MAX_SYMBOL_EQUITY_FRAC, remGross);
 
     if (targetUsd < MIN_NOTIONAL_USD) continue;
     const inst = instMap.get(sig.symbol);
-    const qtyStr = formatQty(targetUsd / sig.markPx, inst?.min_qty);
-    if (!qtyStr) continue;
-
     const side = sig.score > 0 ? 'buy' : 'sell';
-    const res = await submitOrder(state, {
+    const filledUsd = await submitSlicedOrder(state, {
       symbol: sig.symbol,
       side,
-      qty: qtyStr,
+      totalUsd: targetUsd,
+      price: sig.markPx,
+      inst,
+      equity,
       positionEffect: 'open',
       reason: `entry(score=${sig.score},rsi=${sig.rsi15},atr=${(atr * 100).toFixed(2)}%,usd=${Math.round(targetUsd)})`,
+      maxSlices: 7,
     });
-    if (res) {
-      grossNotional += targetUsd;
+    if (filledUsd > 0) {
+      grossNotional += filledUsd;
       openPos.set(sig.symbol, { symbol: sig.symbol, side: side === 'buy' ? 'long' : 'short', marketValue: targetUsd });
       state.positions[sig.symbol] = {
         side: side === 'buy' ? 'long' : 'short',
